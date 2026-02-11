@@ -1,0 +1,125 @@
+你是 Replit 里的资深全栈工程负责人（Staff+）。请基于“自己用为主 + 放网上少量人用 + 不追求高并发/复杂安全”的前提，从 0 到 1 生成一个可在 Replit 上直接运行/部署的 Next.js 单体应用：长音频转录（英文）+ 英译中，并输出完整代码与部署说明。
+
+# 产品定位（请按这个做取舍）
+- 主要给我自己使用，公开到网上但用户很少
+- 优先：实现简单、稳定、好维护、少依赖
+- 不追求：高并发、复杂鉴权、企业级安全（但不要把密钥泄露到前端）
+
+# MVP 目标
+用户上传英文会议/访谈音频（60–300 分钟甚至更长），后台异步用 Google Cloud Speech-to-Text v2 Batch Recognition 转录得到英文稿；随后用 Google Cloud Translation API 翻译为中文稿；支持在线查看、复制、下载（txt 必须；docx 可选；pdf 可后续）。
+
+# 必须遵守的简化架构（最关键）
+1) 使用 Next.js 14 App Router，前后端同域同端口（避免 CORS）
+   - 页面：/ (上传) /jobs (列表) /jobs/[id] (详情)
+   - API：/app/api/v1/* route handlers
+2) 不使用 Redis / BullMQ（为了简单）
+   - 用 Postgres 数据库充当“轻量队列”：jobs 表 + 定时轮询 worker（setInterval）
+   - 通过“原子更新抢锁”确保同一 job 不会被重复执行
+   - 如果用户没提供 Postgres，允许 SQLite（演示用），但 README 要写清楚生产推荐 Postgres（Neon）
+3) 转录与翻译必须异步执行
+   - HTTP 请求只负责创建 job、查询状态、下载结果
+   - 后台任务由同一进程中的 worker loop 处理（适合低流量）
+4) 上传必须前端直传 GCS + Signed URL（V4）
+   - 后端生成 signed upload url
+   - 前端 PUT 直传到 GCS
+   - 后端只保存 gcsUri，不允许后端转发大文件
+
+# 必须实现的功能点（MVP）
+1) 上传音频：mp3/m4a/wav/flac；大文件
+   - UI 显示上传进度
+   - 上传完成后创建 job
+2) Job 状态机：queued / uploading / transcribing / transcribed / translating / done / failed
+3) 转录：Google Cloud Speech-to-Text v2 Batch Recognize（长音频异步）
+   - languageCode 默认 en-US（可配置）
+   - automatic punctuation = true
+   - speaker diarization 默认开启（2–10 speakers 可配置）
+   - 输出：英文 transcript + segments（可选时间戳）
+4) 翻译：Google Cloud Translation API（优先 v3 Advanced 的 translateText）
+   - target 默认 zh-CN（可配置）
+   - 必须做分片：每片 4000–8000 字符或按 code points，避免超限
+   - 翻译优先按 segment 逐段翻译，天然对齐；段太长再按句子边界二次切分
+5) 下载：
+   - 必须支持 txt：英文 / 中文 / 中英对照
+   - docx 可选：若实现，输出表格或一段英文一段中文
+6) 失败重试：
+   - job 详情页提供 Retry 按钮
+   - 后端实现指数退避 + 最大重试次数
+7) 成本控制（简单版即可）：
+   - 限制单用户同时进行的 active job 数（比如 1–2 个）
+   - 限制最大文件大小/时长（可配置）
+   - 记录每次 job 的音频分钟数、英文字符数、中文字符数（用于成本估算）
+
+# 数据模型（建议，用 Prisma）
+- Job:
+  - id
+  - createdAt, updatedAt
+  - status
+  - gcsInputUri
+  - gcsOutputPrefix（或 outputUri）
+  - languageCode, translateTo, diarizationConfig
+  - durationSec（可选）
+  - transcriptEnText（或存 GCS 并缓存一份）
+  - transcriptZhText（同上）
+  - segmentsJson（startMs/endMs/speaker/text）
+  - errorMessage
+  - retryCount, nextRetryAt
+  - lockedAt, lockedBy（用于抢锁）
+  - finishedAt
+
+# Google Cloud 集成（必须写清楚）
+1) 必须启用的 API：
+   - Speech-to-Text API (v2)
+   - Cloud Translation API
+   - Cloud Storage
+2) Replit 认证方式（必须支持且默认采用）：
+   - 把 Service Account JSON 内容放进环境变量 GCP_SA_JSON
+   - 启动时写入临时文件（例如 /tmp/gcp-sa.json），设置 GOOGLE_APPLICATION_CREDENTIALS 指向该文件
+3) IAM 最小权限：
+   - 读写指定 bucket/prefix
+   - 调用 Speech-to-Text 与 Translation
+4) Speech-to-Text v2 Batch：
+   - 输入：gs://bucket/path/audio.xxx
+   - 输出：写到 gs://bucket/path/output/（JSON）
+   - worker 等待 LRO 完成后读取输出 JSON，解析 transcript 与 segments
+
+# API 设计（必须实现）
+- POST /api/v1/uploads/signed-url
+  body: { filename, contentType }
+  resp: { uploadUrl, gcsUri, headersToSend }
+- POST /api/v1/jobs
+  body: { gcsUri, languageCode?, diarization?, translateTo? }
+  resp: { jobId }
+- GET /api/v1/jobs?cursor=
+- GET /api/v1/jobs/:id
+- POST /api/v1/jobs/:id/retry
+- GET /api/v1/jobs/:id/download?type=en|zh|bilingual&format=txt|docx
+
+# 前端页面（必须实现）
+- /：上传页（选择文件→上传→创建任务→跳转详情）
+- /jobs：列表页（状态、创建时间、时长）
+- /jobs/[id]：详情页（英文/中文/对照 tabs、Retry、下载、错误摘要）
+
+# 工程要求（轻量但要靠谱）
+- TypeScript 严格模式
+- Zod 校验 API 输入
+- 基本错误处理与日志（console 或 pino 均可）
+- 不把任何 GCP 密钥暴露到浏览器端
+- README 要能让我在 Replit 上照着做完就能跑通
+
+# 环境变量（我已具备，必须读取）
+- GCP_PROJECT_ID
+- GCS_BUCKET_NAME
+- GCP_SA_JSON（推荐方式）或 GOOGLE_APPLICATION_CREDENTIALS（本地方式）
+- DATABASE_URL（Postgres/Neon；没有则 SQLite）
+- 可选：MAX_FILE_MB, MAX_DURATION_MIN, MAX_ACTIVE_JOBS_PER_USER
+
+# 交付物（你必须输出）
+1) 完整代码（单仓库）：Next.js 页面 + API route handlers + 后台 worker loop
+2) README：Replit Secrets 配置、创建 bucket、启动与验证步骤（含 curl 验证）
+3) .env.example（只写变量名）
+4) scripts：
+   - npm run dev
+   - npm run start
+   - npm run db:migrate（如果 Prisma）
+
+请直接开始生成项目：先输出“文件树”，再逐文件输出代码。每个文件用清晰的路径标题分隔。
