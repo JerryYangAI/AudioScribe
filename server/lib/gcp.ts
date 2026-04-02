@@ -327,17 +327,15 @@ export async function translateSegments(
   segments: Array<{ startMs: number; endMs: number; speaker?: string; text: string }>,
   targetLanguage: string = "zh-CN"
 ): Promise<Array<{ startMs: number; endMs: number; speaker?: string; text: string; translatedText: string }>> {
-  const results: Array<{ startMs: number; endMs: number; speaker?: string; text: string; translatedText: string }> = [];
-
-  for (const segment of segments) {
-    const translated = await translateText(segment.text, targetLanguage);
-    results.push({
-      ...segment,
-      translatedText: translated,
-    });
-  }
-
-  return results;
+  return Promise.all(
+    segments.map(async (segment) => {
+      const translated = await translateText(segment.text, targetLanguage);
+      return {
+        ...segment,
+        translatedText: translated,
+      };
+    })
+  );
 }
 
 export function isGCPConfigured(): boolean {
